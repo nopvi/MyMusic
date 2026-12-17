@@ -1,11 +1,14 @@
 # MyMusic
 
-MyMusic is a native Android music player built with Kotlin and Jetpack Compose, inspired by the supplied Apple Music screenshots. It combines an offline library for audio files on the device with online catalog discovery, artwork, and lyrics.
+MyMusic is a native Android music player built with Kotlin and Jetpack Compose, inspired by the supplied music-player screenshots. Full-length playback comes from audio files imported from the user's device. Internet access is used only for optional lyrics and album-art metadata; the app does not stream online audio.
 
 ## Features
 
 - **Offline playback:** import audio through Android's document picker. MyMusic keeps a persistent URI grant and library metadata; the original audio stays on the device.
-- **Online discovery:** search iTunes Search API for catalog details, album artwork, and playable previews where available.
+- **Library management:** remove tracks from MyMusic without deleting their original device files.
+- **Local search:** search imported track titles, artists, and albums without a network connection.
+- **Playlists:** create and delete playlists, add the current local track, remove tracks, and play a playlist queue.
+- **Online artwork:** look up cover art for local tracks through iTunes Search API; no online audio is played.
 - **Lyrics:** retrieve plain or time-synced lyrics from LRCLIB. Retrieved lyrics are saved locally for later offline viewing.
 - **Artwork caching:** Coil stores recently requested artwork in a bounded 64 MiB disk cache.
 - **Background playback:** Media3 `MediaSessionService` supports playback outside the app and Android media controls.
@@ -13,9 +16,9 @@ MyMusic is a native Android music player built with Kotlin and Jetpack Compose, 
 - **Hi-res source indication:** show a high-sample-rate label for local files when Android's metadata extractor reports at least 88.2 kHz.
 - **Favorites:** persist favorite track metadata and IDs using Preferences DataStore.
 
-## Online catalog limits
+## Online metadata limits
 
-The iTunes Search API is a free discovery API, not a full-length music streaming service. It provides short previews (usually around 30 seconds) for tracks that have a preview URL. MyMusic does not download, unlock, or claim to stream full commercial recordings. Full-length offline playback is for audio files the user already has access to on the device. Catalog search and first-time lyrics/artwork retrieval require an internet connection; cached lyrics/artwork may remain available offline.
+MyMusic uses iTunes Search API only to look up artwork for local tracks and LRCLIB for lyrics. It does not expose or play iTunes previews, download commercial recordings, or stream online audio. Full-length playback is for audio files the user already has access to on the device. First-time lyrics and artwork retrieval require an internet connection; cached lyrics/artwork may remain available offline.
 
 Hi-res output is not guaranteed by the app. It depends on the source file, Android decoder/audio path, device, and connected DAC/headphones. The equalizer is also a platform effect and may be unavailable on some devices.
 
@@ -33,10 +36,11 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 ## Data and privacy
 
 - Imported audio remains in its original location. MyMusic stores only the persisted document URI and extracted track metadata.
-- Search terms are sent to the iTunes Search API. Lyrics requests send the selected track's artist, title, album, and duration to LRCLIB.
+- Local search stays on device. Artwork lookup sends a local track's artist and title to the iTunes Search API; lyrics lookup sends artist, title, album, and duration to LRCLIB.
 - Favorites, the imported-file index, equalizer enabled state, and retrieved lyrics are stored locally with Preferences DataStore.
 - Album art is cached locally using Coil.
+- Android app backup is disabled so persisted document URIs are not restored without their original access grants.
 
 ## AI assistance disclosure
 
-The initial implementation was created with AI coding assistance and then compiled and tested in this repository. Treat it as a working baseline: review API-provider terms, test on target Android devices (especially equalizer and high-resolution output), and perform product/security review before release. Comments in the code are reserved for implementation details rather than authorship claims.
+The application was developed with AI coding assistance. The source, build, and tests are included for review; device-specific behaviors such as high-resolution output and the system equalizer still need validation on the intended Android hardware before production distribution.

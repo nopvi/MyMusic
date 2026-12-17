@@ -1,7 +1,5 @@
 package com.nopvi.mymusic.data
 
-import android.content.Context
-import com.nopvi.mymusic.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -11,16 +9,20 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
-class FreeMusicCatalog(private val context: Context) {
-    suspend fun search(query: String): List<MusicTrack> = withContext(Dispatchers.IO) {
-        val encoded = encode(query.trim())
-        val response = getJson(
-            "https://itunes.apple.com/search?term=$encoded&entity=song&limit=30&country=US",
-        ) ?: return@withContext emptyList()
-        val results = response.optJSONArray("results") ?: return@withContext emptyList()
-        List(results.length()) { index -> results.optJSONObject(index) }
-            .filterNotNull()
-            .mapNotNull(::toTrack)
+class FreeMusicMetadata {
+    suspend fun artworkFor(track: MusicTrack): String? = withContext(Dispatchers.IO) {
+        val query = encode("${track.artist} ${track.title}")
+        val response = getJson("https://itunes.apple.com/search?term=$query&entity=song&limit=15&country=US")
+            ?: return@withContext null
+        val results = response.optJSONArray("results") ?: return@withContext null
+        val match = (0 until results.length())
+            .mapNotNull(results::optJSONObject)
+            .maxByOrNull { candidate -> matchScore(track, candidate) }
+            ?.takeIf { matchScore(track, it) >= 2 }
+            ?: return@withContext null
+        match.optString("artworkUrl100")
+            .takeIf(String::isNotBlank)
+            ?.replace("100x100bb", "600x600bb")
     }
 
     suspend fun lyricsFor(track: MusicTrack): TrackLyrics? = withContext(Dispatchers.IO) {
@@ -51,23 +53,15 @@ class FreeMusicCatalog(private val context: Context) {
         parseLyrics(match)
     }
 
-    private fun toTrack(item: JSONObject): MusicTrack? {
-        val preview = item.optString("previewUrl").takeIf(String::isNotBlank) ?: return null
-        val id = item.optLong("trackId").takeIf { it > 0 }?.toString() ?: return null
-        val artwork = item.optString("artworkUrl100").takeIf(String::isNotBlank)
-            ?.replace("100x100bb", "600x600bb")
-        return MusicTrack(
-            id = "itunes:$id",
-            title = item.optString("trackName").ifBlank { context.getString(R.string.unknown_track) },
-            artist = item.optString("artistName").ifBlank { context.getString(R.string.unknown_artist) },
-            album = item.optString("collectionName").ifBlank { context.getString(R.string.unknown_album) },
-            playbackUri = preview,
-            artworkUrl = artwork,
-            durationMs = item.optLong("trackTimeMillis"),
-            isOnlinePreview = true,
-            mimeType = "audio/mp4",
-        )
+    private fun matchScore(track: MusicTrack, candidate: JSONObject): Int {
+        val wantedTitle = normalize(track.title)
+        val wantedArtist = normalize(track.artist)
+        val resultTitle = normalize(candidate.optString("trackName"))
+        val resultArtist = normalize(candidate.optString("artistName"))
+        return (if (wantedTitle == resultTitle) 2 else 0) + (if (wantedArtist == resultArtist) 2 else 0)
     }
+
+    private fun normalize(value: String): String = value.lowercase().filter(Char::isLetterOrDigit)
 
     private fun parseLyrics(item: JSONObject?): TrackLyrics? {
         if (item == null) return null

@@ -13,8 +13,9 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
-import com.nopvi.mymusic.data.FreeMusicCatalog
+import com.nopvi.mymusic.data.FreeMusicMetadata
 import com.nopvi.mymusic.data.MusicLibraryStore
+import com.nopvi.mymusic.data.MusicPlaylist
 import com.nopvi.mymusic.data.MusicTrack
 import com.nopvi.mymusic.data.TrackLyrics
 import com.nopvi.mymusic.playback.EqualizerController
@@ -27,20 +28,16 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-enum class MusicTab { HOME, RADIO, LIBRARY, SEARCH }
+enum class MusicTab { HOME, PLAYLISTS, LIBRARY, SEARCH }
 
 data class MusicUiState(
     val tab: MusicTab = MusicTab.HOME,
     val localTracks: List<MusicTrack> = emptyList(),
     val favoriteIds: Set<String> = emptySet(),
     val favoriteTracks: List<MusicTrack> = emptyList(),
-    val onlineResults: List<MusicTrack> = emptyList(),
-    val featuredTracks: List<MusicTrack> = emptyList(),
-    val stationTracks: List<MusicTrack> = emptyList(),
-    val stationLoaded: Boolean = false,
+    val playlists: List<MusicPlaylist> = emptyList(),
+    val selectedPlaylistId: String? = null,
     val searchQuery: String = "",
-    val isSearching: Boolean = false,
-    val searchSubmitted: Boolean = false,
     val nowPlaying: MusicTrack? = null,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
@@ -50,6 +47,11 @@ data class MusicUiState(
     val lyricsVisible: Boolean = false,
     val lyricsLoading: Boolean = false,
     val lyrics: TrackLyrics? = null,
+    val showCreatePlaylistDialog: Boolean = false,
+    val playlistPickerTrackId: String? = null,
+    val trackToRemoveId: String? = null,
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val equalizerVisible: Boolean = false,
     val equalizerEnabled: Boolean = false,
     val equalizerAvailable: Boolean = false,
@@ -64,12 +66,13 @@ private data class LibrarySnapshot(
     val localTracks: List<MusicTrack>,
     val favoriteIds: Set<String>,
     val favoriteTracks: List<MusicTrack>,
+    val playlists: List<MusicPlaylist>,
     val equalizerEnabled: Boolean,
 )
 
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val store = MusicLibraryStore(application)
-    private val catalog = FreeMusicCatalog(application)
+    private val metadata = FreeMusicMetadata()
     private val equalizer = EqualizerController()
     private val mutableUiState = MutableStateFlow(MusicUiState())
     val uiState = mutableUiState.asStateFlow()
@@ -96,8 +99,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val player = controller ?: return
-            val id = mediaItem?.mediaId
-            val track = allKnownTracks().firstOrNull { it.id == id }
+            val track = allKnownTracks().firstOrNull { it.id == mediaItem?.mediaId }
             mutableUiState.update {
                 it.copy(
                     nowPlaying = track ?: it.nowPlaying,
@@ -108,7 +110,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     lyricsVisible = false,
                 )
             }
-            track?.let(::loadLyrics)
+            track?.let { current ->
+                loadLyrics(current)
+                if (current.artworkUrl.isNullOrBlank()) loadArtwork(current)
+            }
+        }
+
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            mutableUiState.update { it.copy(shuffleEnabled = shuffleModeEnabled) }
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            mutableUiState.update { it.copy(repeatMode = repeatMode) }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -118,14 +131,21 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            combine(store.localTracks, store.favoriteIds, store.favoriteTracks, store.equalizerEnabled) { tracks, favorites, favoriteTracks, eqEnabled ->
-                LibrarySnapshot(tracks, favorites, favoriteTracks, eqEnabled)
+            combine(
+                store.localTracks,
+                store.favoriteIds,
+                store.favoriteTracks,
+                store.playlists,
+                store.equalizerEnabled,
+            ) { tracks, favorites, favoriteTracks, playlists, eqEnabled ->
+                LibrarySnapshot(tracks, favorites, favoriteTracks, playlists, eqEnabled)
             }.collect { snapshot ->
                 mutableUiState.update {
                     it.copy(
                         localTracks = snapshot.localTracks,
                         favoriteIds = snapshot.favoriteIds,
                         favoriteTracks = snapshot.favoriteTracks,
+                        playlists = snapshot.playlists,
                         equalizerEnabled = snapshot.equalizerEnabled,
                     )
                 }
@@ -139,7 +159,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         connectPlaybackService()
-        loadFeatured()
         viewModelScope.launch {
             while (true) {
                 val player = controller
@@ -158,39 +177,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: MusicTab) {
-        mutableUiState.update { it.copy(tab = tab, message = null) }
+        mutableUiState.update { it.copy(tab = tab, selectedPlaylistId = null, message = null) }
     }
 
     fun updateSearchQuery(query: String) {
         mutableUiState.update { it.copy(searchQuery = query) }
-    }
-
-    fun search(query: String = mutableUiState.value.searchQuery) {
-        val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty()) return
-        mutableUiState.update {
-            it.copy(tab = MusicTab.SEARCH, searchQuery = cleanQuery, isSearching = true, searchSubmitted = true)
-        }
-        viewModelScope.launch {
-            val results = runCatching { catalog.search(cleanQuery) }.getOrDefault(emptyList())
-            mutableUiState.update { it.copy(onlineResults = results, isSearching = false) }
-        }
-    }
-
-    private fun loadFeatured() {
-        viewModelScope.launch {
-            val tracks = runCatching { catalog.search("alternative indie") }.getOrDefault(emptyList())
-            mutableUiState.update { it.copy(featuredTracks = tracks) }
-        }
-    }
-
-    fun startStation(query: String) {
-        mutableUiState.update { it.copy(isSearching = true, stationLoaded = false, tab = MusicTab.RADIO) }
-        viewModelScope.launch {
-            val results = runCatching { catalog.search(query) }.getOrDefault(emptyList())
-            mutableUiState.update { it.copy(stationTracks = results, stationLoaded = true, isSearching = false) }
-            results.firstOrNull()?.let { play(it, results) }
-        }
     }
 
     fun importFiles(uris: List<Uri>) {
@@ -217,6 +208,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val playableQueue = queue.filter { it.playbackUri.isNotBlank() }
+        if (playableQueue.isEmpty()) {
+            mutableUiState.update { it.copy(message = "player_error") }
+            return
+        }
         val selectedIndex = playableQueue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         mutableUiState.update {
             it.copy(
@@ -244,15 +239,27 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun skipNext() {
-        controller?.let { player ->
-            if (player.hasNextMediaItem()) player.seekToNextMediaItem()
-        }
+        controller?.let { player -> if (player.hasNextMediaItem()) player.seekToNextMediaItem() }
     }
 
     fun skipPrevious() {
         controller?.let { player ->
             if (player.currentPosition > 3_000L) player.seekTo(0L)
             else if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
+        }
+    }
+
+    fun toggleShuffle() {
+        val player = controller ?: return
+        player.shuffleModeEnabled = !player.shuffleModeEnabled
+    }
+
+    fun cycleRepeatMode() {
+        val player = controller ?: return
+        player.repeatMode = when (player.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
         }
     }
 
@@ -275,6 +282,76 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         mutableUiState.update { it.copy(lyricsVisible = false) }
     }
 
+    fun openCreatePlaylistDialog() {
+        mutableUiState.update { it.copy(showCreatePlaylistDialog = true) }
+    }
+
+    fun closeCreatePlaylistDialog() {
+        mutableUiState.update { it.copy(showCreatePlaylistDialog = false) }
+    }
+
+    fun createPlaylist(name: String) {
+        viewModelScope.launch {
+            val playlist = store.createPlaylist(name)
+            mutableUiState.update {
+                if (playlist == null) it.copy(message = "playlist_name_required")
+                else it.copy(showCreatePlaylistDialog = false, selectedPlaylistId = playlist.id, message = "playlist_created")
+            }
+        }
+    }
+
+    fun selectPlaylist(playlistId: String?) {
+        mutableUiState.update { it.copy(selectedPlaylistId = playlistId) }
+    }
+
+    fun openPlaylistPicker(track: MusicTrack) {
+        mutableUiState.update { it.copy(playlistPickerTrackId = track.id) }
+    }
+
+    fun closePlaylistPicker() {
+        mutableUiState.update { it.copy(playlistPickerTrackId = null) }
+    }
+
+    fun addTrackToPlaylist(playlistId: String) {
+        val trackId = mutableUiState.value.playlistPickerTrackId ?: return
+        viewModelScope.launch {
+            val added = store.addTrackToPlaylist(playlistId, trackId)
+            mutableUiState.update {
+                it.copy(
+                    playlistPickerTrackId = null,
+                    message = if (added) "playlist_track_added" else "playlist_track_exists",
+                )
+            }
+        }
+    }
+
+    fun requestRemoveTrack(trackId: String) {
+        mutableUiState.update { it.copy(trackToRemoveId = trackId) }
+    }
+
+    fun cancelRemoveTrack() {
+        mutableUiState.update { it.copy(trackToRemoveId = null) }
+    }
+
+    fun confirmRemoveTrack() {
+        val trackId = mutableUiState.value.trackToRemoveId ?: return
+        viewModelScope.launch {
+            store.removeLocalTrack(trackId)
+            mutableUiState.update { it.copy(trackToRemoveId = null, message = "track_removed") }
+        }
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        viewModelScope.launch { store.removeTrackFromPlaylist(playlistId, trackId) }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        viewModelScope.launch {
+            store.deletePlaylist(playlistId)
+            mutableUiState.update { it.copy(selectedPlaylistId = null, message = "playlist_deleted") }
+        }
+    }
+
     private fun loadLyrics(track: MusicTrack) {
         if (lyricCache.containsKey(track.id)) {
             mutableUiState.update { it.copy(lyrics = lyricCache[track.id], lyricsLoading = false) }
@@ -291,12 +368,22 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            val lyrics = runCatching { catalog.lyricsFor(track) }.getOrNull()
+            val lyrics = runCatching { metadata.lyricsFor(track) }.getOrNull()
             if (lyrics != null) store.saveLyrics(track.id, lyrics)
             lyricCache[track.id] = lyrics
             mutableUiState.update { state ->
                 if (state.nowPlaying?.id == track.id) state.copy(lyrics = lyrics, lyricsLoading = false)
                 else state
+            }
+        }
+    }
+
+    private fun loadArtwork(track: MusicTrack) {
+        viewModelScope.launch {
+            val artworkUrl = runCatching { metadata.artworkFor(track) }.getOrNull() ?: return@launch
+            store.updateArtwork(track.id, artworkUrl)
+            mutableUiState.update { state ->
+                if (state.nowPlaying?.id == track.id) state.copy(nowPlaying = track.copy(artworkUrl = artworkUrl)) else state
             }
         }
     }
@@ -322,9 +409,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setEqualizerPreset(preset: String) {
         val state = mutableUiState.value
-        val levels = state.equalizerFrequencies.mapIndexed { index, frequency ->
+        val levels = state.equalizerFrequencies.mapIndexed { index, _ ->
             val normalized = if (state.equalizerFrequencies.size <= 1) 0f
-            else index.toFloat() / (state.equalizerFrequencies.lastIndex).toFloat()
+            else index.toFloat() / state.equalizerFrequencies.lastIndex.toFloat()
             val target = when (preset) {
                 "bass" -> when {
                     normalized < 0.3f -> 700
@@ -362,6 +449,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isPlaying = mediaController.isPlaying,
                         isBuffering = mediaController.playbackState == Player.STATE_BUFFERING,
+                        shuffleEnabled = mediaController.shuffleModeEnabled,
+                        repeatMode = mediaController.repeatMode,
                     )
                 }
             }.onFailure {
@@ -402,8 +491,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         .build()
 
     private fun allKnownTracks(): List<MusicTrack> = with(mutableUiState.value) {
-        (localTracks + favoriteTracks + onlineResults + featuredTracks + stationTracks + listOfNotNull(nowPlaying))
-            .distinctBy(MusicTrack::id)
+        (localTracks + favoriteTracks + listOfNotNull(nowPlaying)).distinctBy(MusicTrack::id)
     }
 
     override fun onCleared() {

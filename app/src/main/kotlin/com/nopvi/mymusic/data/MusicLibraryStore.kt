@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.map
 import com.nopvi.mymusic.R
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 private val Context.musicDataStore by preferencesDataStore(name = "music_library")
 
@@ -25,6 +26,7 @@ class MusicLibraryStore(private val context: Context) {
     private val favoriteCatalogKey = stringPreferencesKey("favorite_catalog")
     private val equalizerEnabledKey = booleanPreferencesKey("equalizer_enabled")
     private val lyricsCacheKey = stringPreferencesKey("lyrics_cache")
+    private val playlistsKey = stringPreferencesKey("playlists")
 
     val localTracks: Flow<List<MusicTrack>> = context.musicDataStore.data.map { preferences ->
         decodeTracks(preferences[libraryKey].orEmpty())
@@ -36,6 +38,10 @@ class MusicLibraryStore(private val context: Context) {
 
     val favoriteTracks: Flow<List<MusicTrack>> = context.musicDataStore.data.map { preferences ->
         decodeTracks(preferences[favoriteCatalogKey].orEmpty())
+    }
+
+    val playlists: Flow<List<MusicPlaylist>> = context.musicDataStore.data.map { preferences ->
+        decodePlaylists(preferences[playlistsKey].orEmpty())
     }
 
     val equalizerEnabled: Flow<Boolean> = context.musicDataStore.data.map { preferences ->
@@ -70,6 +76,81 @@ class MusicLibraryStore(private val context: Context) {
             preferences[favoriteCatalogKey] = encodeTracks(catalog)
         }
         return isFavorite
+    }
+
+    suspend fun createPlaylist(name: String): MusicPlaylist? {
+        val cleanName = name.trim().take(60)
+        if (cleanName.isBlank()) return null
+        val playlist = MusicPlaylist(UUID.randomUUID().toString(), cleanName, emptyList())
+        context.musicDataStore.edit { preferences ->
+            val current = decodePlaylists(preferences[playlistsKey].orEmpty())
+            preferences[playlistsKey] = encodePlaylists(current + playlist)
+        }
+        return playlist
+    }
+
+    suspend fun addTrackToPlaylist(playlistId: String, trackId: String): Boolean {
+        var added = false
+        context.musicDataStore.edit { preferences ->
+            val localIds = decodeTracks(preferences[libraryKey].orEmpty()).mapTo(mutableSetOf(), MusicTrack::id)
+            if (trackId !in localIds) return@edit
+            val current = decodePlaylists(preferences[playlistsKey].orEmpty())
+            preferences[playlistsKey] = encodePlaylists(current.map { playlist ->
+                if (playlist.id == playlistId && trackId !in playlist.trackIds) {
+                    added = true
+                    playlist.copy(trackIds = playlist.trackIds + trackId)
+                } else playlist
+            })
+        }
+        return added
+    }
+
+    suspend fun removeLocalTrack(trackId: String) {
+        context.musicDataStore.edit { preferences ->
+            val tracks = decodeTracks(preferences[libraryKey].orEmpty()).associateBy(MusicTrack::id).toMutableMap()
+            tracks.remove(trackId)
+            preferences[libraryKey] = encodeTracks(tracks)
+
+            val favoriteIds = preferences[favoritesKey].orEmpty().toMutableSet()
+            favoriteIds.remove(trackId)
+            preferences[favoritesKey] = favoriteIds
+            val favorites = decodeTracks(preferences[favoriteCatalogKey].orEmpty()).associateBy(MusicTrack::id).toMutableMap()
+            favorites.remove(trackId)
+            preferences[favoriteCatalogKey] = encodeTracks(favorites)
+
+            val playlists = decodePlaylists(preferences[playlistsKey].orEmpty()).map { playlist ->
+                playlist.copy(trackIds = playlist.trackIds - trackId)
+            }
+            preferences[playlistsKey] = encodePlaylists(playlists)
+        }
+    }
+
+    suspend fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        context.musicDataStore.edit { preferences ->
+            val current = decodePlaylists(preferences[playlistsKey].orEmpty())
+            preferences[playlistsKey] = encodePlaylists(current.map { playlist ->
+                if (playlist.id == playlistId) playlist.copy(trackIds = playlist.trackIds - trackId) else playlist
+            })
+        }
+    }
+
+    suspend fun deletePlaylist(playlistId: String) {
+        context.musicDataStore.edit { preferences ->
+            val current = decodePlaylists(preferences[playlistsKey].orEmpty())
+            preferences[playlistsKey] = encodePlaylists(current.filterNot { it.id == playlistId })
+        }
+    }
+
+    suspend fun updateArtwork(trackId: String, artworkUrl: String) {
+        context.musicDataStore.edit { preferences ->
+            val local = decodeTracks(preferences[libraryKey].orEmpty()).associateBy(MusicTrack::id).toMutableMap()
+            local[trackId]?.let { local[trackId] = it.copy(artworkUrl = artworkUrl) }
+            preferences[libraryKey] = encodeTracks(local)
+
+            val favorites = decodeTracks(preferences[favoriteCatalogKey].orEmpty()).associateBy(MusicTrack::id).toMutableMap()
+            favorites[trackId]?.let { favorites[trackId] = it.copy(artworkUrl = artworkUrl) }
+            preferences[favoriteCatalogKey] = encodeTracks(favorites)
+        }
     }
 
     suspend fun setEqualizerEnabled(enabled: Boolean) {
@@ -165,7 +246,6 @@ class MusicLibraryStore(private val context: Context) {
                 playbackUri = item.getString("playbackUri"),
                 artworkUrl = item.optString("artworkUrl").takeIf(String::isNotBlank),
                 durationMs = item.optLong("durationMs"),
-                isOnlinePreview = item.optBoolean("isOnlinePreview", false),
                 mimeType = item.optString("mimeType").takeIf(String::isNotBlank),
                 sampleRateHz = item.optInt("sampleRateHz").takeIf { it > 0 },
             )
@@ -184,7 +264,29 @@ class MusicLibraryStore(private val context: Context) {
                 put("durationMs", track.durationMs)
                 put("mimeType", track.mimeType.orEmpty())
                 put("sampleRateHz", track.sampleRateHz ?: 0)
-                put("isOnlinePreview", track.isOnlinePreview)
+            })
+        }
+    }.toString()
+
+    private fun decodePlaylists(json: String): List<MusicPlaylist> = runCatching {
+        val array = JSONArray(json)
+        List(array.length()) { index ->
+            val item = array.getJSONObject(index)
+            val trackIds = item.optJSONArray("trackIds") ?: JSONArray()
+            MusicPlaylist(
+                id = item.getString("id"),
+                name = item.optString("name"),
+                trackIds = List(trackIds.length()) { trackIds.getString(it) },
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    private fun encodePlaylists(playlists: List<MusicPlaylist>): String = JSONArray().apply {
+        playlists.forEach { playlist ->
+            put(JSONObject().apply {
+                put("id", playlist.id)
+                put("name", playlist.name)
+                put("trackIds", JSONArray(playlist.trackIds))
             })
         }
     }.toString()

@@ -8,13 +8,18 @@ data class MusicTrack(
     val playbackUri: String,
     val artworkUrl: String? = null,
     val durationMs: Long = 0L,
-    val isOnlinePreview: Boolean = false,
     val mimeType: String? = null,
     val sampleRateHz: Int? = null,
 ) {
     val hasHighSampleRateSource: Boolean
-        get() = !isOnlinePreview && (sampleRateHz ?: 0) >= 88_200
+        get() = (sampleRateHz ?: 0) >= 88_200
 }
+
+data class MusicPlaylist(
+    val id: String,
+    val name: String,
+    val trackIds: List<String>,
+)
 
 data class LyricLine(
     val timeMs: Long?,
